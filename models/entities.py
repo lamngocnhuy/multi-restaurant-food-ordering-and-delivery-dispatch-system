@@ -155,6 +155,14 @@ class DeliverySimulation(Base):
     start_longitude = Column(Float, nullable=False)
 
 
+class OrderDeliveryLocation(Base):
+    __tablename__ = "order_delivery_locations"
+
+    order_id = Column(String, ForeignKey("orders.id"), primary_key=True)
+    latitude = Column(Float, nullable=False)
+    longitude = Column(Float, nullable=False)
+
+
 class CheckoutGroupOrder(Base):
     __tablename__ = "checkout_group_orders"
 

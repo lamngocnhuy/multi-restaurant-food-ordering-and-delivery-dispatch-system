@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Food Dispatch System</title>
   <link rel="stylesheet" href="/static/forms.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" defer></script>
+  <script src="/static/driver-tracking-map.js" defer></script>
   <script src="/static/forms.js" defer></script>
   <script src="/static/restaurant-menu.js" defer></script>
   <script src="/static/dashboards.js" defer></script>
@@ -130,7 +133,7 @@
                 <div class="mb-2">
                   <label for="addressInput" class="form-label small fw-bold">Địa chỉ giao hàng</label>
                   <input id="addressInput" class="form-control" autocomplete="street-address"
-                         value="19 Nguyễn Hữu Thọ, Quận 7" required>
+                         required>
                 </div>
                 <div class="mb-3">
                   <label for="paymentSelect" class="form-label small fw-bold">Phương thức thanh toán</label>
@@ -945,6 +948,9 @@
         <section class="border rounded bg-light p-2 mt-2 mb-2">
           <p class="small fw-semibold mb-1">Vị trí tài xế · Mô phỏng</p>
           <p class="small text-muted mb-1">${caption}</p>
+          <button type="button" class="btn btn-sm btn-outline-success me-2"
+                  data-driver-map="${escapeHtml(order.order_id)}"
+                  data-latitude="${lat}" data-longitude="${lon}">Xem bản đồ</button>
           <a class="small" href="${mapUrl}" target="_blank" rel="noopener noreferrer">
             Mở vị trí mô phỏng trên bản đồ
           </a>

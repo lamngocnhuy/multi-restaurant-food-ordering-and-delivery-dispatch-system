@@ -29,6 +29,7 @@ from models.entities import (
     CheckoutGroupOrder,
     DeliveryAssignment,
     DeliverySimulation,
+    OrderDeliveryLocation,
     DeliveryFailure,
     FoodItem,
     Order,
@@ -563,6 +564,13 @@ def price_checkout(form, db, user, *, quote_only=False):
         db.add(order)
         db.flush()
 
+        if form.latitude is not None and form.longitude is not None:
+            db.add(OrderDeliveryLocation(
+                order_id=order.id,
+                latitude=form.latitude,
+                longitude=form.longitude,
+            ))
+
         db.add(OrderPricing(
             order_id=order.id, delivery_fee=price["delivery_fee"],
             distance_km=price["distance_km"], discount=price["discount"],
@@ -636,9 +644,12 @@ def simulated_driver_location(db, order, user):
         return None
 
     elapsed = (utc_now() - simulation.started_at).total_seconds()
-    fraction = min(1.0, max(0.0, elapsed / 180))
-    latitude = min(90.0, simulation.start_latitude + 0.006 * fraction)
-    longitude = min(180.0, simulation.start_longitude + 0.008 * fraction)
+    fraction = min(1.0, max(0.0, elapsed / 35))
+    destination = db.get(OrderDeliveryLocation, order.id)
+    end_lat = destination.latitude if destination else min(90.0, simulation.start_latitude + 0.006)
+    end_lon = destination.longitude if destination else min(180.0, simulation.start_longitude + 0.008)
+    latitude = simulation.start_latitude + (end_lat - simulation.start_latitude) * fraction
+    longitude = simulation.start_longitude + (end_lon - simulation.start_longitude) * fraction
 
     return {
         "latitude": round(latitude, 5),
