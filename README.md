@@ -1,6 +1,6 @@
 # Gather — Multi-Restaurant Food Ordering & Delivery Dispatch
 
-A runnable implementation of the supplied **Báo cáo thực hành lab 03** report: one customer cart and checkout, separate restaurant orders, preparation, driver dispatch, ordered pickups, tracking, reviews, reports, and weekly reconciliation.
+A runnable implementation of the supplied **Báo cáo thực hành lab 03** report: one customer basket for dishes from multiple restaurants, one restaurant per checkout, preparation, driver dispatch, tracking, reviews, reports, and weekly reconciliation.
 
 Built with **Python, FastAPI, PostgreSQL, SQLAlchemy, HTML/Jinja2, Bootstrap 5, and JavaScript**. Bootstrap assets are included locally. Money is stored as integer Vietnamese đồng and business data persists in PostgreSQL.
 
@@ -60,22 +60,26 @@ Other seeded restaurant owners are `restaurant2@localtable.vn` through `restaura
 
 ## Delivery address
 
-Customers start without a delivery address. Enter the street address, including building or unit details, and use **Use my current location** to fill in the coordinates from the device. Browser location access requires localhost or HTTPS. You can also enter coordinates manually. The confirmed address is saved per account in the current browser.
+Customers start without a delivery address. Choose the delivery point by clicking or dragging the pin on the map, or use **Use my current location** to read device coordinates. Both options look up a matching street address; check the result and add any building, unit or apartment details before saving. Browser location access requires permission and localhost or HTTPS. If GPS or address lookup is unavailable, enter the address and coordinates manually. Selected coordinates are sent to OpenStreetMap Nominatim for the address lookup. Customers can save multiple addresses to their account, change the default, and update their name and phone from the account menu.
 
-The device location button fills coordinates only. Delivery tracking maps use OpenStreetMap.
+Delivery tracking maps use OpenStreetMap.
+
+## Driver onboarding and live updates
+
+Applicants can choose **Apply to drive** on the sign-in page. An administrator reviews each application and approves or rejects it with a reason; approval creates a driver account. Administrators can schedule future non-overlapping shifts for active drivers, who can view their upcoming shifts. Role-scoped order events use Server-Sent Events, with existing polling retained as a fallback.
 
 ## Complete order walkthrough
 
-1. Sign in as a customer. On **Order food**, search or filter restaurants, open a menu, customize a dish, and add it to your basket. Add dishes from two nearby restaurants to see how the basket groups them.
-2. Review quantities, fees and totals. Enter a delivery address and coordinates near central Ho Chi Minh City (the seed locations are around District 1). Try `WELCOME10` or `FREESHIP`. Server quoting and checkout revalidate prices, availability, acceptance, distance and totals.
-3. Choose COD or online. Online checkout opens a clearly labelled **sandbox** page to simulate success or failure. Failed payment can be retried; idempotency keys prevent duplicate orders.
-4. In independent browser profiles, sign into the restaurant workspaces. Accept, prepare and mark each portion ready using its owning account. Separate profiles keep roles signed in independently.
-5. Open the driver workspace, go online, grant location access, accept an offer, and confirm each pickup in order after the restaurant is ready. Complete after all pickups, confirming collected cash for COD. Declined offers are reassigned when another eligible driver is available.
+1. Sign in as a customer. On **Order food**, search or filter restaurants, open a menu, customize a dish, and add it to your basket. Add dishes from multiple restaurants; the basket keeps them grouped by restaurant.
+2. Choose **Order from this restaurant** for one group. Each checkout creates an order for only that restaurant; items from other restaurants remain in the basket for later checkouts. Enter a delivery address and try `WELCOME10` or `FREESHIP`. Server quoting and checkout revalidate prices, availability, acceptance, distance and totals for the selected restaurant.
+3. Choose COD or online. Online checkout opens a clearly labelled **sandbox** page to simulate success or failure. Its QR includes the order amount and fake `DEMO` bank details; it is not a valid VietQR and cannot receive money. Failed payment can be retried; idempotency keys prevent duplicate orders.
+4. In independent browser profiles, sign into the restaurant workspaces. Once the selected restaurant accepts the order, the system searches for a driver. The pickup is blocked until that restaurant marks the food ready. Separate profiles keep roles signed in independently.
+5. Open the driver workspace, go online, grant location access, accept an offer, and confirm pickup after the restaurant marks it ready. Complete delivery after pickup, confirming collected cash for COD. Declined offers are reassigned when another eligible driver is available.
 6. Watch the customer timeline/map update. After delivery, review each restaurant and the driver. Check restaurant/admin reports, run reconciliation and mark a settlement paid.
 
-Dispatch uses geographic distance for nearby-driver selection and pickup sequencing, rather than live road/traffic routing. Configurable defaults: **5 km between grouped restaurants**, **15 km dispatch radius**, **12,000₫ base + 4,000₫/km delivery per restaurant**, **10% restaurant commission**. The report does not supply those numeric values. Admins can change them.
+Dispatch uses geographic distance for nearby-driver selection rather than live road/traffic routing. Configurable defaults: **15 km dispatch radius**, **12,000₫ base + 4,000₫/km delivery**, **10% restaurant commission**. The report does not supply those numeric values. Admins can change them.
 
-Unanswered driver offers expire after 60 seconds and are reconsidered on the 30-second dispatch sweep. A driver cannot accept an expired/reassigned offer.
+Unanswered driver offers expire after 30 seconds and are reconsidered on the 30-second dispatch sweep. A driver cannot accept an expired/reassigned offer; the next sweep releases the old reservation and tries another eligible driver.
 
 One restaurant's rejection removes/refunds only that portion; remaining portions can continue. Incident reporting exposes admin cancellation/refund/retry decisions. Refund and settlement records do not move real money in this sandbox.
 
@@ -96,7 +100,7 @@ python scripts/load_test.py --demo --base-url http://127.0.0.1:8000 --users 200 
 TEST_DATABASE_URL='postgresql+psycopg://gather:your-local-password@localhost:5432/gather_test' pytest -q
 ```
 
-The suite creates/drops its test schema. Its guard rejects a PostgreSQL database name without the `_test` suffix. Never point it at an application database. Recorded validation and measured catalog latency are in [verification](docs/verification.md).
+The suite creates/drops its test schema. Its guard rejects a PostgreSQL database name without the `_test` suffix. Never point it at an application database. Recorded validation and measured catalog latency are in [verification](docs/verification.md). The Vietnamese [modeling chapter](docs/modeling.md) contains use-case/activity/sequence diagrams, separate order/payment/trip state diagrams, a class diagram, an ERD, and specifications.
 
 The load test signs in once as a customer, then exercises restaurant discovery, menu listing and a restaurant menu with up to 200 concurrent clients sharing that session. Login and warm-up are excluded from timing. `--demo` uses the seeded customer and default demo password. For a dedicated customer, pass `--email` or set `GATHER_LOAD_TEST_EMAIL`; the script prompts for the password. Set `GATHER_LOAD_TEST_PASSWORD` for non-interactive runs or if the demo account uses a customized password. Use HTTPS when testing a non-local server. The test reports failures and per-endpoint p95, failing if any exceeds 2 seconds. Retain the JSON with server specifications.
 

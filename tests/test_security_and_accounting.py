@@ -54,13 +54,16 @@ def test_payment_callbacks_require_signature_and_deduplicate_external_reference(
 
 def test_restaurant_cannot_read_or_change_other_restaurant_suborder(api,db):
     login(api)
-    for dish in dishes(db):add(api,dish)
+    selected=dishes(db)
+    for dish in selected:add(api,dish)
     order=place(api)['order'];sub=order['suborders'][0];owner=db.get(User,db.get(Restaurant,sub['restaurant_id']).owner_id)
+    remaining=ok(api.get('/api/cart'))['groups']
+    other_order=place(api,restaurant_id=remaining[0]['restaurant_id'])['order']
+    other=other_order['suborders'][0]
     login(api,'restaurant',owner.email)
     scoped=ok(api.get('/api/orders/'+order['id']))['order']
     assert len(scoped['suborders'])==1
     assert scoped['total']==sub['total']
-    other=next(s for s in order['suborders'] if s['id']!=sub['id'])
     assert api.post('/api/restaurant/suborders/'+other['id']+'/status',json={'status':'accepted'}).status_code==404
 
 
@@ -108,7 +111,10 @@ def test_unanswered_driver_offer_expires_and_is_reassigned(api,db):
         driver.online=True;driver.available=True;driver.last_location_at=now()
     db.commit();o=accept_all(api,db,o)
     trip=db.get(Trip,o['trip']['id']);previous=trip.driver_id
-    trip.created_at=now()-timedelta(seconds=100);db.commit()
+    trip.created_at=now()-timedelta(seconds=29);db.commit()
+    retry_waiting_dispatch(db);db.commit();db.refresh(trip)
+    assert trip.status=='offered' and trip.driver_id==previous
+    trip.created_at=now()-timedelta(seconds=31);db.commit()
     retry_waiting_dispatch(db);db.commit();db.refresh(trip)
     assert trip.status=='offered' and trip.driver_id!=previous
     assert previous in trip.declined_driver_ids and db.get(Driver,previous).available

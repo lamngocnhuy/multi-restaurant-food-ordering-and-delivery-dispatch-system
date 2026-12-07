@@ -40,7 +40,7 @@ def test_customer_order_entry_uses_the_signed_in_catalog(api):
     cart = ok(api.post('/api/cart/items', json={'menu_item_id': dish['id']}))
     assert cart['item_count'] == 1
 
-    quote = ok(api.post('/api/cart/quote', json=ADDRESS))
+    quote = ok(api.post('/api/cart/quote', json={**ADDRESS, 'restaurant_id': restaurant['id']}))
     order = place(api)['order']
     assert order['total'] == quote['total']
     assert order['suborders'][0]['restaurant_id'] == restaurant['id']

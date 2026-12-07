@@ -17,9 +17,11 @@
   const destinations = Object.freeze({customer:'/order',restaurant:'/restaurant',driver:'/driver',admin:'/admin'});
   let mode = 'login';
 
-  function showError(message = '') {
+  function showError(message = '', success = false) {
     feedback.textContent = message;
     feedback.hidden = !message;
+    feedback.classList.toggle('form-success', success);
+    feedback.classList.toggle('form-error', !success);
   }
 
   function setPasswordVisible(visible) {
@@ -32,23 +34,27 @@
   passwordToggle.addEventListener('click', () => setPasswordVisible(password.type === 'password'));
 
   function changeMode(next) {
-    mode = next === 'register' ? 'register' : 'login';
+    mode = ['register', 'driver-application'].includes(next) ? next : 'login';
     const registering = mode === 'register';
-    document.querySelector('#auth-name-field').hidden = !registering;
-    document.querySelector('#auth-phone-field').hidden = !registering;
-    name.disabled = phone.disabled = !registering;
-    name.required = registering;
+    const applying = mode === 'driver-application';
+    const needsIdentity = registering || applying;
+    document.querySelector('#auth-name-field').hidden = !needsIdentity;
+    document.querySelector('#auth-phone-field').hidden = !needsIdentity;
+    name.disabled = phone.disabled = !needsIdentity;
+    name.required = needsIdentity;
     setPasswordVisible(false);
     password.minLength = registering ? 8 : 1;
     password.autocomplete = registering ? 'new-password' : 'current-password';
     password.placeholder = registering ? 'At least 8 characters' : 'Your password';
-    form.action = '/api/auth/' + mode;
-    title.textContent = registering ? 'Create a customer account' : 'Sign in to Gather';
-    description.textContent = registering
-      ? 'Create an account to order from local restaurants. Staff should sign in with their work account.'
-      : 'One sign-in for customers, restaurant teams, drivers, and administrators.';
-    submitLabel.textContent = registering ? 'Create account' : 'Sign in';
-    if (demo) demo.hidden = registering;
+    form.action = applying ? '/api/driver-applications' : '/api/auth/' + mode;
+    title.textContent = applying ? 'Apply to become a driver' : registering ? 'Create a customer account' : 'Sign in to Gather';
+    description.textContent = applying
+      ? 'Send your contact details to the operations team. You can sign in as a driver after an administrator approves your application.'
+      : registering
+        ? 'Create an account to order from local restaurants. Staff should sign in with their work account.'
+        : 'One sign-in for customers, restaurant teams, drivers, and administrators.';
+    submitLabel.textContent = applying ? 'Submit application' : registering ? 'Create account' : 'Sign in';
+    if (demo) demo.hidden = mode !== 'login';
     tabs.forEach(tab => {
       const active = tab.dataset.authMode === mode;
       tab.classList.toggle('active', active);
@@ -81,7 +87,7 @@
     if (submit.disabled) return;
     if (mode !== tab.dataset.authMode) password.value = '';
     changeMode(tab.dataset.authMode);
-    (mode === 'register' ? name : email).focus();
+    (mode !== 'login' ? name : email).focus();
   }));
 
   document.querySelectorAll('[data-demo-role]').forEach(button => button.addEventListener('click', () => {
@@ -101,6 +107,15 @@
     submitLabel.textContent = mode === 'register' ? 'Creating account…' : 'Signing in…';
     let navigating = false;
     try {
+      if (mode === 'driver-application') {
+        await request('/api/driver-applications', {
+          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload),
+        });
+        form.reset();
+        changeMode('login');
+        showError('Application submitted. The operations team will review it before activating your driver account.', true);
+        return;
+      }
       const {user} = await request('/api/auth/' + mode, {
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload),
       });

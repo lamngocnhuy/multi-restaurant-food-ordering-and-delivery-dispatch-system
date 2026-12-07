@@ -20,6 +20,44 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     __table_args__ = (CheckConstraint("role IN ('customer','restaurant','driver','admin')", name='valid_role'),)
 
+class DeliveryAddress(Base):
+    __tablename__ = 'delivery_addresses'
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey('users.id',ondelete='CASCADE'), index=True)
+    label: Mapped[str] = mapped_column(String(60))
+    address: Mapped[str] = mapped_column(String(300))
+    lat: Mapped[float] = mapped_column(Float)
+    lng: Mapped[float] = mapped_column(Float)
+    phone: Mapped[str] = mapped_column(String(30), default='')
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class DriverApplication(Base):
+    __tablename__ = 'driver_applications'
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=uid)
+    name: Mapped[str] = mapped_column(String(120))
+    email: Mapped[str] = mapped_column(String(254), index=True)
+    phone: Mapped[str] = mapped_column(String(30), default='')
+    password_hash: Mapped[str] = mapped_column(String(300))
+    status: Mapped[str] = mapped_column(String(20), default='pending', index=True)
+    review_reason: Mapped[str] = mapped_column(String(500), default='')
+    reviewed_by: Mapped[str | None] = mapped_column(ForeignKey('users.id'), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (CheckConstraint("status IN ('pending','approved','rejected')", name='driver_application_status'),)
+
+class DriverShift(Base):
+    __tablename__ = 'driver_shifts'
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=uid)
+    driver_id: Mapped[str] = mapped_column(ForeignKey('drivers.id'), index=True)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(20), default='scheduled')
+    note: Mapped[str] = mapped_column(String(300), default='')
+    created_by: Mapped[str] = mapped_column(ForeignKey('users.id'))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (CheckConstraint("status IN ('scheduled','cancelled','completed')", name='driver_shift_status'),)
+
 class Restaurant(Base):
     __tablename__ = 'restaurants'
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=uid)

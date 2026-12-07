@@ -5,7 +5,7 @@ from math import radians, sin, cos, asin, sqrt, ceil
 from collections import defaultdict
 from fastapi import HTTPException
 from sqlalchemy import select, delete, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, object_session
 from models.entities import User, Restaurant, MenuItem, CartItem, Order, SubOrder, OrderItem, OrderEvent, Payment, Driver, Trip, Review, DispatchConfig, Refund, now, uid
 from properties.config import PAYMENT_PROVIDER
 
@@ -33,8 +33,10 @@ def restaurant_json(db,r):
 def menu_json(m):
     return {k:getattr(m,k) for k in ['id','restaurant_id','code','name','description','category','price','image','available','popular','options']} | {'restaurant_name':m.restaurant.name}
 def driver_json(d):
-    return {'id':d.id,'name':d.user.name,'phone':d.user.phone,'online':d.online,'available':d.available,'lat':d.lat,'lng':d.lng,'last_location_at':iso(d.last_location_at)}
-def payment_json(p): return {'id':p.id,'order_id':p.order_id,'amount':p.amount,'status':p.status,'provider':p.provider,'checkout_url':f'/payment/{p.id}'}
+    db=object_session(d)
+    rating,count=db.execute(select(func.avg(Review.rating),func.count(Review.id)).where(Review.target_type=='driver',Review.target_id==d.id)).one() if db else (None,0)
+    return {'id':d.id,'name':d.user.name,'phone':d.user.phone,'online':d.online,'available':d.available,'lat':d.lat,'lng':d.lng,'last_location_at':iso(d.last_location_at),'rating':round(rating,1) if rating else None,'review_count':count}
+def payment_json(p): return {'id':p.id,'order_id':p.order_id,'amount':p.amount,'status':p.status,'provider':p.provider,'checkout_url':f'/payment/{p.id}','qr_url':f'/api/payments/{p.id}/qr.svg'}
 def event(db,o,status,message):
     e=OrderEvent(order_id=o.id,status=status,message=message);db.add(e)
     if 'events' in o.__dict__: o.events.append(e)
@@ -116,8 +118,8 @@ def cart_json(db,u):
     return {'items':items,'groups':list(groups.values()),'subtotal':sum(i['line_total'] for i in items),'item_count':sum(i['quantity'] for i in items)}
 
 def quote(db,u,data,lock=False):
-    rows=cart_rows(db,u.id)
-    if not rows: fail('Your cart is empty. Add a dish before checkout.')
+    rows=[c for c in cart_rows(db,u.id) if c.menu_item.restaurant_id==data.restaurant_id]
+    if not rows: fail('Choose a restaurant that has dishes in your basket.')
     menus={c.menu_item_id:c.menu_item for c in rows}
     if lock:
         for m in db.scalars(select(MenuItem).where(MenuItem.id.in_(menus)).order_by(MenuItem.id).with_for_update().execution_options(populate_existing=True)): menus[m.id]=m
@@ -125,10 +127,8 @@ def quote(db,u,data,lock=False):
     if lock:
         restaurants={r.id:r for r in db.scalars(select(Restaurant).where(Restaurant.id.in_(restaurants)).order_by(Restaurant.id).with_for_update().execution_options(populate_existing=True))}
     cfg=config(db);rs=list(restaurants.values());groups={}
-    for i,r in enumerate(rs):
+    for r in rs:
         if not r.accepting_orders: fail(f'{r.name} is not accepting orders. Remove its dishes or try again later.')
-        for other in rs[i+1:]:
-            if distance((r.lat,r.lng),(other.lat,other.lng))>cfg.max_group_distance_km: fail(f'{r.name} and {other.name} are more than {cfg.max_group_distance_km:g} km apart. Place separate orders.')
         km=distance((r.lat,r.lng),(data.lat,data.lng))
         if km>30: fail(f'The delivery address is outside the 30 km service area for {r.name}.')
         fee=cfg.base_delivery_fee+ceil(km)*cfg.per_km_fee
@@ -162,6 +162,8 @@ def checkout(db,u,data):
     lock_customer(db,u)
     old=db.scalar(order_query().where(Order.customer_id==u.id,Order.idempotency_key==data.idempotency_key))
     if old: return old,next((p for p in reversed(old.payments) if p.status=='pending'),None)
+    selected_cart_ids=[c.id for c in cart_rows(db,u.id) if c.menu_item.restaurant_id==data.restaurant_id]
+    if not selected_cart_ids: fail('Choose a restaurant that has dishes in your basket.')
     q,groups,restaurants=quote(db,u,data,True)
     if data.payment_method=='online' and PAYMENT_PROVIDER!='sandbox': fail('Online payments are unavailable. Please choose COD.',503)
     o=Order(id=uid(),code='GT-'+uid().replace('-','')[:10].upper(),customer_id=u.id,idempotency_key=data.idempotency_key,status='awaiting_payment' if data.payment_method=='online' else 'pending',payment_method=data.payment_method,payment_status='pending' if data.payment_method=='online' else 'cod_pending',subtotal=q['subtotal'],delivery_fee=q['delivery_fee'],discount=q['discount'],total=q['total'],refund_amount=0,address=data.address,lat=data.lat,lng=data.lng,phone=data.phone,note=data.note,promo_code=q['promo_code'])
@@ -172,7 +174,7 @@ def checkout(db,u,data):
         for item in g['items']: db.add(OrderItem(suborder_id=s.id,**item))
     p=create_payment(db,o) if data.payment_method=='online' else None
     event(db,o,o.status,'Order created. Complete sandbox payment to notify restaurants.' if p else 'Order placed. Waiting for restaurants to confirm.')
-    db.execute(delete(CartItem).where(CartItem.user_id==u.id));db.flush();db.expire(o)
+    db.execute(delete(CartItem).where(CartItem.id.in_(selected_cart_ids),CartItem.user_id==u.id));db.flush();db.expire(o)
     return get_order(db,o.id),p
 
 def complete_payment(db,p,outcome,reference):
@@ -218,7 +220,8 @@ def route_stops(start,subs,destination):
 
 def dispatch(db,o,force=False):
     active=[s for s in o.suborders if s.status not in {'rejected','cancelled'}]
-    if not active or o.status in DONE or o.status in {'awaiting_payment','incident'} or any(s.status in {'pending','awaiting_payment'} for s in active):return False
+    eligible=any(s.status in {'accepted','preparing','ready','picked_up','delivering'} for s in active)
+    if not active or not eligible or o.status in DONE or o.status in {'awaiting_payment','incident'} or any(s.status=='awaiting_payment' for s in active):return False
     t=o.trip
     if t and t.status not in {'declined','cancelled'}:return True
     cfg=config(db);excluded=t.declined_driver_ids if t else []
@@ -237,13 +240,13 @@ def dispatch(db,o,force=False):
     event(db,o,'driver_offered',f'A delivery offer was sent to {d.user.name}.');db.flush();return True
 
 def retry_waiting_dispatch(db):
-    for o in db.scalars(order_query().where(Order.status.in_(['accepted','preparing','ready'])).with_for_update(skip_locked=True).execution_options(populate_existing=True)):
+    for o in db.scalars(order_query().where(Order.status.in_(['pending','accepted','preparing','ready'])).with_for_update(skip_locked=True).execution_options(populate_existing=True)):
         t=o.trip
         if t and t.status=='offered':
             offered=t.created_at if t.created_at.tzinfo else t.created_at.replace(tzinfo=timezone.utc)
-            if now()-offered>=timedelta(seconds=60):
+            if now()-offered>=timedelta(seconds=30):
                 t.status='declined';t.declined_driver_ids=list(set(t.declined_driver_ids+[t.driver_id]));t.driver.available=True
-                event(db,o,'driver_offer_expired','The driver did not answer within 60 seconds. Finding another nearby driver.')
+                event(db,o,'driver_offer_expired','The driver did not answer within 30 seconds. Finding another nearby driver.')
                 db.flush()
         if not o.trip or o.trip.status=='declined':dispatch(db,o)
 
@@ -257,14 +260,18 @@ def record_refund(db,o,amount,reason,suborder_id=None):
 
 def credit_suborder(db,o,s,reason):
     if s.status in {'rejected','cancelled'}:return
-    if o.trip and o.trip.status in {'accepted','picking_up','delivering','delivered'}:fail('Contact an administrator to change an order after its driver has accepted.',409)
+    if o.trip and o.trip.status in {'accepted','picking_up','delivering','delivered'} and s.status!='pending':fail('Contact an administrator to change an order after its driver has accepted.',409)
     record_refund(db,o,s.total,reason or 'Restaurant declined the order',s.id)
     s.status='rejected';o.refund_amount+=s.total
     if o.payment_method=='online' and o.payment_status in {'paid','partially_refunded'}:
         o.payment_status='refunded' if o.refund_amount==o.total else 'partially_refunded'
-    if o.trip and o.trip.status=='offered':
+    if o.trip and o.trip.status in {'offered','accepted','picking_up'}:
         t=o.trip;t.pickups=[x for x in t.pickups if x['suborder_id']!=s.id];t.delivery_fee-=s.delivery_fee;t.cod_amount=max(0,t.cod_amount-s.total)
         if not t.pickups:t.status='cancelled';t.driver.available=True
+        elif t.status in {'accepted','picking_up'} and all(p['picked_up'] for p in t.pickups):
+            t.status='delivering';o.status='delivering'
+            for sub in o.suborders:
+                if sub.status=='picked_up':sub.status='delivering'
     event(db,o,'rejected',f'{s.restaurant_name} declined: {reason or "Unable to prepare this order"}. {s.total:,} VND removed from the payable total.');refresh_status(db,o)
 
 def cancel_order(db,o,reason,admin=False):

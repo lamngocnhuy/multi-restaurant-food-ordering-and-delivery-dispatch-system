@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
@@ -30,6 +31,7 @@ class CartEdit(Input):
     options: dict | None = None
     note: str | None = Field(default=None,max_length=300)
 class Quote(Input):
+    restaurant_id: str = Field(min_length=1,max_length=40)
     address: str = Field(min_length=5,max_length=300)
     lat: float = Field(ge=-90,le=90)
     lng: float = Field(ge=-180,le=180)
@@ -87,6 +89,24 @@ class AccountEdit(Input):
     active: bool
 class ProfileEdit(Input):
     accepting_orders: bool
+class CustomerProfileEdit(Input):
+    name: str | None = Field(default=None,min_length=2,max_length=120)
+    phone: str | None = Field(default=None,max_length=30)
+class DeliveryAddressInput(Input):
+    label: str = Field(min_length=1,max_length=60)
+    address: str = Field(min_length=5,max_length=300)
+    lat: float = Field(ge=-90,le=90)
+    lng: float = Field(ge=-180,le=180)
+    phone: str = Field(default='',max_length=30)
+    is_default: bool = False
+class DriverApplicationReview(Input):
+    status: Literal['approved','rejected']
+    reason: str = Field(default='',max_length=500)
+class DriverShiftCreate(Input):
+    driver_id: str = Field(min_length=1,max_length=40)
+    starts_at: datetime
+    ends_at: datetime
+    note: str = Field(default='',max_length=300)
 class Resolve(Reason):
     action: Literal['cancel','retry_dispatch']
 class Sandbox(Input):

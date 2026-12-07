@@ -1,25 +1,36 @@
 """Role-scoped JSON API. Business mutations run in one database transaction."""
 from datetime import datetime, timezone, timedelta, date
 from collections import Counter, defaultdict
+import asyncio
 import hashlib
 import hmac
 import logging
 import threading
 import time
-from fastapi import APIRouter, Depends, Request, Response, HTTPException
-from sqlalchemy import select, delete, func
+from fastapi import APIRouter, Depends, Request, Response, HTTPException, Query
+from fastapi.responses import Response as FastAPIResponse, StreamingResponse
+import io
+import json
+import qrcode
+from qrcode.image.svg import SvgFragmentImage
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import Request as URLRequest, urlopen
+from sqlalchemy import select, delete, func, and_, or_
 from sqlalchemy.orm import Session, selectinload
-from database.connection import get_db
+from database.connection import get_db, SessionLocal
 from models.entities import *
 from forms.schemas import *
 from services.commerce import *
 from services.reconciliation import reconcile, settlement_json, aware
+from services.report_export import export_report
 from utilities.security import hash_password, check_password, token_for, read_token
 from properties.config import COOKIE_SECURE, APP_ENV, SEED_DEMO, PAYMENT_PROVIDER, PAYMENT_SECRET
 
 router=APIRouter(prefix='/api')
 log=logging.getLogger('gather.security')
 login_attempts={};attempts_lock=threading.Lock()
+reverse_geocode_lock=threading.Lock();last_reverse_geocode_at=0.0
 
 def current(request:Request,db:Session=Depends(get_db)):
     token=request.cookies.get('gather_session','');id_=read_token(token);u=db.get(User,id_) if id_ else None
@@ -35,7 +46,7 @@ def roles(*allowed):
             raise HTTPException(403,'Your account does not have permission to perform this action.')
         return u
     return dependency
-customer=roles('customer');restaurant_user=roles('restaurant');driver_user=roles('driver');admin=roles('admin');reporter=roles('restaurant','admin')
+customer=roles('customer');restaurant_user=roles('restaurant');driver_user=roles('driver');admin=roles('admin');reporter=roles('restaurant','driver','admin')
 
 def owned_restaurant(db,u):
     r=db.scalar(select(Restaurant).where(Restaurant.owner_id==u.id))
@@ -84,6 +95,75 @@ def register(data:Register,response:Response,db:Session=Depends(get_db)):
     u=User(name=data.name,email=data.email.lower(),phone=data.phone,password_hash=hash_password(data.password),role='customer',active=True);db.add(u);db.flush();cookie(response,u)
     return {'user':view_user(db,u)}
 
+@router.patch('/auth/profile')
+def profile_update(data:CustomerProfileEdit,db:Session=Depends(get_db),u:User=Depends(customer)):
+    lock_customer(db,u)
+    for key,value in data.model_dump(exclude_unset=True).items():
+        if value is not None:setattr(u,key,value)
+    db.flush()
+    return {'user':view_user(db,u)}
+
+@router.get('/addresses')
+def address_list(db:Session=Depends(get_db),u:User=Depends(customer)):
+    addresses=db.scalars(select(DeliveryAddress).where(DeliveryAddress.user_id==u.id).order_by(DeliveryAddress.is_default.desc(),DeliveryAddress.created_at.desc()))
+    return {'addresses':[{'id':a.id,'label':a.label,'address':a.address,'lat':a.lat,'lng':a.lng,'phone':a.phone,'is_default':a.is_default} for a in addresses]}
+
+@router.post('/addresses',status_code=201)
+def address_create(data:DeliveryAddressInput,db:Session=Depends(get_db),u:User=Depends(customer)):
+    lock_customer(db,u)
+    existing=list(db.scalars(select(DeliveryAddress).where(DeliveryAddress.user_id==u.id)))
+    is_default=data.is_default or not existing
+    if is_default:
+        for address in existing:address.is_default=False
+    address=DeliveryAddress(user_id=u.id,**data.model_dump(exclude={'is_default'}),is_default=is_default)
+    db.add(address);db.flush()
+    return {'address':{'id':address.id,'label':address.label,'address':address.address,'lat':address.lat,'lng':address.lng,'phone':address.phone,'is_default':address.is_default}}
+
+@router.patch('/addresses/{address_id}')
+def address_update(address_id:str,data:DeliveryAddressInput,db:Session=Depends(get_db),u:User=Depends(customer)):
+    lock_customer(db,u)
+    address=db.scalar(select(DeliveryAddress).where(DeliveryAddress.id==address_id,DeliveryAddress.user_id==u.id).with_for_update())
+    if not address:fail('Saved address was not found.',404)
+    for other in db.scalars(select(DeliveryAddress).where(DeliveryAddress.user_id==u.id)):
+        if other.id!=address.id and data.is_default:other.is_default=False
+    for key,value in data.model_dump(exclude={'is_default'}).items():setattr(address,key,value)
+    address.is_default=data.is_default or address.is_default
+    db.flush()
+    return {'address':{'id':address.id,'label':address.label,'address':address.address,'lat':address.lat,'lng':address.lng,'phone':address.phone,'is_default':address.is_default}}
+
+@router.post('/addresses/{address_id}/default')
+def address_set_default(address_id:str,db:Session=Depends(get_db),u:User=Depends(customer)):
+    lock_customer(db,u)
+    address=db.scalar(select(DeliveryAddress).where(DeliveryAddress.id==address_id,DeliveryAddress.user_id==u.id).with_for_update())
+    if not address:fail('Saved address was not found.',404)
+    for other in db.scalars(select(DeliveryAddress).where(DeliveryAddress.user_id==u.id)):
+        other.is_default=other.id==address.id
+    db.flush()
+    return {'address':{'id':address.id,'label':address.label,'address':address.address,'lat':address.lat,'lng':address.lng,'phone':address.phone,'is_default':True}}
+
+@router.delete('/addresses/{address_id}')
+def address_delete(address_id:str,db:Session=Depends(get_db),u:User=Depends(customer)):
+    lock_customer(db,u)
+    address=db.scalar(select(DeliveryAddress).where(DeliveryAddress.id==address_id,DeliveryAddress.user_id==u.id).with_for_update())
+    if not address:fail('Saved address was not found.',404)
+    was_default=address.is_default
+    db.delete(address);db.flush()
+    if was_default:
+        replacement=db.scalar(select(DeliveryAddress).where(DeliveryAddress.user_id==u.id).order_by(DeliveryAddress.created_at.desc()).limit(1))
+        if replacement:replacement.is_default=True
+    db.flush()
+    return {'message':'Saved address deleted.'}
+
+@router.post('/driver-applications',status_code=201)
+def driver_application_create(data:Register,db:Session=Depends(get_db)):
+    email=data.email.lower()
+    if db.scalar(select(User).where(User.email==email)):fail('This email already belongs to an account.',409)
+    pending=db.scalar(select(DriverApplication).where(DriverApplication.email==email,DriverApplication.status=='pending'))
+    if pending:fail('An application for this email is already awaiting review.',409)
+    application=DriverApplication(name=data.name,email=email,phone=data.phone,password_hash=hash_password(data.password),status='pending')
+    db.add(application);db.flush()
+    return {'application':{'id':application.id,'name':application.name,'email':application.email,'status':application.status}}
+
 @router.post('/auth/login')
 def login(data:Login,request:Request,response:Response,db:Session=Depends(get_db)):
     ip=request.client.host if request.client else 'unknown';key=(ip,data.email.lower());stamp=time.monotonic()
@@ -103,17 +183,96 @@ def login(data:Login,request:Request,response:Response,db:Session=Depends(get_db
 @router.post('/auth/logout')
 def logout(response:Response):response.delete_cookie('gather_session',path='/');return {'message':'Signed out.'}
 
+@router.get('/events')
+def events(request:Request):
+    token=request.cookies.get('gather_session','')
+    user_id=read_token(token)
+    with SessionLocal() as session:
+        u=session.get(User,user_id) if user_id else None
+        if not u or not u.active:
+            log.warning('authentication_denied path=%s',request.url.path)
+            raise HTTPException(401,'Please sign in to continue.')
+        role=u.role
+    restaurant_id=None
+    if role=='restaurant':
+        with SessionLocal() as session:
+            restaurant_id=session.scalar(select(Restaurant.id).where(Restaurant.owner_id==user_id))
+        if not restaurant_id:fail('Your restaurant profile has not been configured.',404)
+    last_event_id=request.headers.get('last-event-id','')
+    try:
+        timestamp,event_id=last_event_id.split('|',1)
+        cursor_time=datetime.fromisoformat(timestamp)
+        if cursor_time.tzinfo is None:cursor_time=cursor_time.replace(tzinfo=timezone.utc)
+    except (ValueError,TypeError):
+        cursor_time=now()-timedelta(seconds=2)
+        event_id=''
+
+    async def stream():
+        nonlocal cursor_time,event_id
+        yield 'retry: 3000\n\n'
+        last_heartbeat=time.monotonic()
+        while not await request.is_disconnected():
+            cursor=or_(OrderEvent.created_at>cursor_time,and_(OrderEvent.created_at==cursor_time,OrderEvent.id>event_id))
+            stmt=select(OrderEvent).where(cursor)
+            if role=='customer':
+                stmt=stmt.where(OrderEvent.order_id.in_(select(Order.id).where(Order.customer_id==user_id)))
+            elif role=='restaurant':
+                stmt=stmt.where(OrderEvent.order_id.in_(select(SubOrder.order_id).join(Order,Order.id==SubOrder.order_id).where(SubOrder.restaurant_id==restaurant_id,restaurant_visibility())))
+            elif role=='driver':
+                stmt=stmt.where(OrderEvent.order_id.in_(select(Trip.order_id).where(Trip.driver_id==user_id)))
+            with SessionLocal() as session:
+                rows=list(session.scalars(stmt.order_by(OrderEvent.created_at,OrderEvent.id).limit(100)))
+            for item in rows:
+                cursor_time=aware(item.created_at)
+                event_id=item.id
+                payload=json.dumps({'order_id':item.order_id,'status':item.status,'message':item.message,'created_at':item.created_at.isoformat()},ensure_ascii=False)
+                yield f'id: {cursor_time.isoformat()}|{event_id}\nevent: order\ndata: {payload}\n\n'
+            if time.monotonic()-last_heartbeat>=15:
+                yield ': keep-alive\n\n'
+                last_heartbeat=time.monotonic()
+            await asyncio.sleep(.8)
+
+    return StreamingResponse(stream(),media_type='text/event-stream',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
+
 @router.get('/config')
 def public_config(db:Session=Depends(get_db)):
     c=config(db)
     return {'currency':'VND','city':'Ho Chi Minh City','default_location':{'lat':10.7769,'lng':106.7009},'max_group_distance_km':c.max_group_distance_km,'base_delivery_fee':c.base_delivery_fee,'per_km_fee':c.per_km_fee,'payment_provider':PAYMENT_PROVIDER,'sandbox_payment':PAYMENT_PROVIDER=='sandbox','promos':[{'code':'WELCOME10','description':'10% off food, up to 50,000₫'},{'code':'FREESHIP','description':'Up to 30,000₫ off delivery'}]}
 
+@router.post('/delivery/reverse-geocode')
+def reverse_geocode(data:Location,u:User=Depends(customer)):
+    global last_reverse_geocode_at
+    query=urlencode({'lat':format(data.lat,'.6f'),'lon':format(data.lng,'.6f'),'format':'jsonv2','addressdetails':'1'})
+    request=URLRequest(
+        f'https://nominatim.openstreetmap.org/reverse?{query}',
+        headers={'User-Agent':'GatherFoodDelivery/1.0 (delivery address lookup)','Accept':'application/json','Accept-Language':'vi,en'},
+    )
+    try:
+        with reverse_geocode_lock:
+            delay=1.0-(time.monotonic()-last_reverse_geocode_at)
+            if delay>0:time.sleep(delay)
+            last_reverse_geocode_at=time.monotonic()
+            with urlopen(request,timeout=5) as response:
+                result=json.loads(response.read())
+    except (URLError,TimeoutError,json.JSONDecodeError) as exc:
+        log.warning('reverse_geocode_failed error=%s',type(exc).__name__)
+        raise HTTPException(503,'Could not look up this address right now. Enter it manually and try again later.') from exc
+    address=result.get('display_name') if isinstance(result,dict) else None
+    if not isinstance(address,str) or not address.strip():
+        raise HTTPException(404,'No street address was found for this location. Enter it manually.')
+    return {'address':address}
+
 @router.get('/restaurants', dependencies=[Depends(customer)])
-def restaurants(q:str='',category:str='',db:Session=Depends(get_db)):
+def restaurants(q:str='',category:str='',lat:float|None=None,lng:float|None=None,radius_km:float=15,db:Session=Depends(get_db)):
+    if (lat is None)!=(lng is None):fail('Provide both latitude and longitude for location search.')
+    if lat is not None and (not -90<=lat<=90 or not -180<=lng<=180):fail('Location coordinates are invalid.')
+    if not 0<radius_km<=100:fail('Search radius must be greater than 0 and no more than 100 km.')
     stmt=select(Restaurant)
     if q:stmt=stmt.where(Restaurant.name.ilike(f'%{q[:100]}%')|Restaurant.description.ilike(f'%{q[:100]}%'))
     if category and category.lower() not in {'all','all cuisines'}:stmt=stmt.where(Restaurant.category.ilike(category[:80]))
-    return {'restaurants':[restaurant_json(db,r) for r in db.scalars(stmt.order_by(Restaurant.featured.desc(),Restaurant.name))]}
+    results=list(db.scalars(stmt.order_by(Restaurant.featured.desc(),Restaurant.name)))
+    if lat is not None:results=[r for r in results if distance((lat,lng),(r.lat,r.lng))<=radius_km]
+    return {'restaurants':[restaurant_json(db,r) for r in results]}
 
 @router.get('/restaurants/{rid}', dependencies=[Depends(customer)])
 def restaurant_detail(rid:str,db:Session=Depends(get_db)):
@@ -205,6 +364,22 @@ def payment_detail(pid:str,db:Session=Depends(get_db),u:User=Depends(current)):
     accessible(db,p.order,u)
     if u.role not in {'customer','admin'}:fail('Only the customer can view payment details.',403)
     return {'payment':payment_json(p)}
+
+@router.get('/payments/{pid}/qr.svg')
+def payment_qr(pid:str,db:Session=Depends(get_db),u:User=Depends(current)):
+    p=db.get(Payment,pid)
+    if not p:fail('Payment was not found.',404)
+    accessible(db,p.order,u)
+    if u.role not in {'customer','admin'}:fail('Only the customer can view payment details.',403)
+    payload=sandbox_payment_qr_payload(p.id,p.amount)
+    qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=10,border=4)
+    qr.add_data(payload);qr.make(fit=True)
+    image=qr.make_image(image_factory=SvgFragmentImage)
+    output=io.BytesIO();image.save(output)
+    return FastAPIResponse(content=output.getvalue(),media_type='image/svg+xml',headers={'Cache-Control':'no-store'})
+
+def sandbox_payment_qr_payload(payment_id,amount):
+    return f'GATHER-SANDBOX|NOT-A-REAL-VIETQR|BANK=DEMO|ACCOUNT=0000000000|ACCOUNT_NAME=GATHER_DEMO|AMOUNT={amount}|CURRENCY=VND|REFERENCE={payment_id}'
 
 @router.post('/payments/{pid}/sandbox')
 def sandbox_payment(pid:str,data:Sandbox,db:Session=Depends(get_db),u:User=Depends(customer)):
@@ -301,7 +476,9 @@ def restaurant_status(sid:str,data:RestaurantStatus,db:Session=Depends(get_db),u
     else:
         if data.status=='accepted' and not db.get(Restaurant,s.restaurant_id).accepting_orders:fail('Enable accepting orders in your restaurant settings first.')
         s.status=data.status;event(db,o,data.status,f'{s.restaurant_name} '+{'accepted':'accepted your order.','preparing':'is preparing your food.','ready':'has your food ready for pickup.'}[data.status]);refresh_status(db,o)
-    db.flush();dispatch(db,o);return {'order':scoped_json(db,o,u)}
+    db.flush()
+    if data.status=='accepted':dispatch(db,o)
+    return {'order':scoped_json(db,o,u)}
 
 @router.get('/driver/dashboard')
 def driver_dashboard(db:Session=Depends(get_db),u:User=Depends(driver_user)):
@@ -310,7 +487,8 @@ def driver_dashboard(db:Session=Depends(get_db),u:User=Depends(driver_user)):
     os=list(db.scalars(order_query().where(Order.id.in_(select(Trip.order_id).where(Trip.driver_id==u.id))).order_by(Order.created_at.desc())))
     active=[o for o in os if o.trip.status not in {'delivered','cancelled','declined'}];history=[o for o in os if o.trip.status in {'delivered','cancelled'}]
     finished=[o.trip for o in os if o.trip.status=='delivered']
-    return {'driver':driver_json(d),'stats':{'completed_trips':len(finished),'earnings':sum(t.delivery_fee for t in finished),'total_cod':sum(t.cod_collected for t in finished)},'trips':[order_json(o) for o in active],'history':[order_json(o) for o in history]}
+    shifts=db.scalars(select(DriverShift).where(DriverShift.driver_id==u.id,DriverShift.status=='scheduled',DriverShift.ends_at>now()).order_by(DriverShift.starts_at))
+    return {'driver':driver_json(d),'stats':{'completed_trips':len(finished),'earnings':sum(t.delivery_fee for t in finished),'total_cod':sum(t.cod_collected for t in finished)},'trips':[order_json(o) for o in active],'history':[order_json(o) for o in history],'shifts':[shift_json(s) for s in shifts]}
 
 @router.post('/driver/status')
 def driver_status(data:Online,db:Session=Depends(get_db),u:User=Depends(driver_user)):
@@ -342,6 +520,7 @@ def trip_order(db,tid,u):
 def trip_accept(tid:str,db:Session=Depends(get_db),u:User=Depends(driver_user)):
     t,o=trip_order(db,tid,u)
     if t.status!='offered':fail('This trip is no longer awaiting acceptance.',409)
+    if now()-aware(t.created_at)>=timedelta(seconds=30):fail('This trip offer expired after 30 seconds. Wait for another offer.',409)
     if not t.pickups or not o.address or not o.phone:fail('Trip details are incomplete. Contact support.',409)
     t.status='accepted';o.status='picking_up';event(db,o,'picking_up',f'{u.name} accepted your trip and is heading to the first restaurant.');return {'order':order_json(o)}
 
@@ -390,15 +569,21 @@ def trip_incident(tid:str,data:Reason,db:Session=Depends(get_db),u:User=Depends(
     if len(data.reason)<5:fail('Describe the problem in at least 5 characters so support can help.')
     t.status='incident';o.status='incident';event(db,o,'incident',f'Driver reported an incident: {data.reason}. Support has been notified.');return {'order':order_json(o)}
 
-@router.get('/reports')
-def reports(from_date:date|None=None,to_date:date|None=None,db:Session=Depends(get_db),u:User=Depends(reporter)):
+def report_data(db,u,from_date=None,to_date=None,status=None,area='',restaurant_id=None):
     if from_date and to_date and from_date>to_date:fail('From date must be before or equal to to date.')
+    if status and status not in {'awaiting_payment','payment_failed','pending','accepted','preparing','ready','picking_up','picked_up','delivering','delivered','cancelled','rejected','incident'}:
+        fail('Choose a valid order status.')
+    if restaurant_id and u.role!='admin':fail('Only administrators can filter reports by restaurant.',403)
     stmt=order_query()
     zone=__import__('zoneinfo').ZoneInfo('Asia/Ho_Chi_Minh')
     if from_date:stmt=stmt.where(Order.created_at>=datetime.combine(from_date,datetime.min.time(),zone).astimezone(timezone.utc))
     if to_date:stmt=stmt.where(Order.created_at<datetime.combine(to_date+timedelta(days=1),datetime.min.time(),zone).astimezone(timezone.utc))
-    rid=owned_restaurant(db,u).id if u.role=='restaurant' else None
-    if rid:stmt=stmt.where(Order.id.in_(select(SubOrder.order_id).where(SubOrder.restaurant_id==rid)),restaurant_visibility())
+    rid=owned_restaurant(db,u).id if u.role=='restaurant' else restaurant_id
+    if rid:stmt=stmt.where(Order.id.in_(select(SubOrder.order_id).where(SubOrder.restaurant_id==rid)))
+    if u.role=='restaurant':stmt=stmt.where(restaurant_visibility())
+    if u.role=='driver':stmt=stmt.where(Order.id.in_(select(Trip.order_id).where(Trip.driver_id==u.id)))
+    if status:stmt=stmt.where(Order.status==status)
+    if area:stmt=stmt.where(Order.address.ilike(f'%{area[:100]}%'))
     os=list(db.scalars(stmt.order_by(Order.created_at.desc())));completed=[o for o in os if o.status=='delivered'];cfg=config(db)
     subs=[s for o in completed for s in o.suborders if s.status=='delivered' and (not rid or s.restaurant_id==rid)]
     food_discounts=sum(s.discount for s in subs if s.order.promo_code!='FREESHIP')
@@ -408,13 +593,113 @@ def reports(from_date:date|None=None,to_date:date|None=None,db:Session=Depends(g
     for o in os:
         key=aware(o.created_at).astimezone(zone).date().isoformat();daily[key]['orders']+=1
         if o.status=='delivered':daily[key]['revenue']+=sum(s.total for s in o.suborders if s.status=='delivered' and (not rid or s.restaurant_id==rid))
-    return {'summary':{'total_orders':len(os),'completed_orders':len(completed),'gross_revenue':gross,'food_revenue':food,'delivery_fees':fees,'discounts':discounts,'food_discounts':food_discounts,'delivery_discounts':discounts-food_discounts,'refunds':refunds,'commission':commission,'net_revenue':food-food_discounts-commission},'daily':[{'date':k,**v} for k,v in sorted(daily.items())],'orders':[scoped_json(db,o,u) for o in os]}
+    cancelled_statuses={'cancelled','rejected'}
+    cancelled=sum(o.status in cancelled_statuses for o in os)
+    status_counts=dict(Counter(o.status for o in os))
+    summary={'total_orders':len(os),'completed_orders':len(completed),'gross_revenue':gross,'food_revenue':food,'delivery_fees':fees,'discounts':discounts,'food_discounts':food_discounts,'delivery_discounts':discounts-food_discounts,'refunds':refunds,'commission':commission,'net_revenue':food-food_discounts-commission,'cancelled_orders':cancelled,'cancellation_rate':round(cancelled*100/len(os),2) if os else 0,'active_orders':sum(o.status not in DONE for o in os)}
+    top_dishes=[]
+    peak_hours=[]
+    if u.role in {'restaurant','admin'}:
+        dish_totals=defaultdict(lambda:{'quantity':0,'revenue':0})
+        hour_counts=Counter()
+        for order in os:
+            local_created=aware(order.created_at).astimezone(zone)
+            hour_counts[local_created.hour]+=1
+            for sub in order.suborders:
+                if rid and sub.restaurant_id!=rid:continue
+                if sub.status!='delivered':continue
+                for item in sub.items:
+                    total=dish_totals[item.name];total['quantity']+=item.quantity;total['revenue']+=item.line_total
+        top_dishes=[{'name':name,**values} for name,values in sorted(dish_totals.items(),key=lambda x:(-x[1]['quantity'],-x[1]['revenue'],x[0]))[:10]]
+        peak_hours=[{'hour':hour,'orders':count} for hour,count in sorted(hour_counts.items(),key=lambda x:(-x[1],x[0]))]
+        summary['accepted_orders']=status_counts.get('accepted',0)+status_counts.get('preparing',0)+status_counts.get('ready',0)+status_counts.get('delivered',0)
+    if u.role=='driver':
+        trips=[o.trip for o in os if o.trip and o.trip.driver_id==u.id]
+        summary.update({'successful_deliveries':sum(t.status=='delivered' for t in trips),'failed_deliveries':sum(t.status in {'cancelled','incident'} for t in trips),'earnings':sum(t.delivery_fee for t in trips if t.status=='delivered'),'total_cod':sum(t.cod_collected for t in trips if t.status=='delivered')})
+        rating,count=db.execute(select(func.avg(Review.rating),func.count(Review.id)).where(Review.target_type=='driver',Review.target_id==u.id)).one()
+        summary['average_rating']=round(rating,1) if rating else None;summary['review_count']=count
+    if u.role=='admin':
+        user_stmt=select(User)
+        if from_date:user_stmt=user_stmt.where(User.created_at>=datetime.combine(from_date,datetime.min.time(),zone).astimezone(timezone.utc))
+        if to_date:user_stmt=user_stmt.where(User.created_at<datetime.combine(to_date+timedelta(days=1),datetime.min.time(),zone).astimezone(timezone.utc))
+        new_users=list(db.scalars(user_stmt))
+        summary.update({'gmv':gross,'new_users':len(new_users),'new_partners':sum(v.role=='restaurant' for v in new_users),'new_drivers':sum(v.role=='driver' for v in new_users),'success_rate':round(len(completed)*100/len(os),2) if os else 0})
+    partners=[{'id':r.id,'name':r.name} for r in db.scalars(select(Restaurant).order_by(Restaurant.name))] if u.role=='admin' else []
+    return {'summary':summary,'daily':[{'date':k,**v} for k,v in sorted(daily.items())],'status_counts':status_counts,'top_dishes':top_dishes,'peak_hours':peak_hours,'partners':partners,'filters':{'from_date':str(from_date or ''),'to_date':str(to_date or ''),'status':status or '', 'area':area or '', 'restaurant_id':rid or ''},'orders':[scoped_json(db,o,u) for o in os]}
+
+@router.get('/reports')
+def reports(from_date:date|None=None,to_date:date|None=None,status:str|None=None,area:str='',restaurant_id:str|None=None,db:Session=Depends(get_db),u:User=Depends(reporter)):
+    return report_data(db,u,from_date,to_date,status,area,restaurant_id)
+
+@router.get('/reports/export')
+def reports_export(format_:str=Query(default='pdf',alias='format'),from_date:date|None=None,to_date:date|None=None,status:str|None=None,area:str='',restaurant_id:str|None=None,db:Session=Depends(get_db),u:User=Depends(reporter)):
+    if format_ not in {'pdf','xlsx'}:fail('Choose pdf or xlsx as the export format.')
+    report=report_data(db,u,from_date,to_date,status,area,restaurant_id)
+    content,media_type,extension=export_report(report,format_)
+    filename=f'gather-report-{now().date().isoformat()}.{extension}'
+    return StreamingResponse(io.BytesIO(content),media_type=media_type,headers={'Content-Disposition':f'attachment; filename="{filename}"','Cache-Control':'no-store'})
 
 @router.get('/admin/dashboard')
 def admin_dashboard(db:Session=Depends(get_db),u:User=Depends(admin)):
     os=list(db.scalars(order_query().order_by(Order.created_at.desc())));users=list(db.scalars(select(User).order_by(User.created_at.desc())));ss=list(db.scalars(select(Settlement).order_by(Settlement.period_start.desc())))
     c=config(db)
-    return {'stats':{'total_orders':db.scalar(select(func.count(Order.id))),'active_orders':sum(o.status not in DONE for o in os),'revenue':sum(o.total-o.refund_amount for o in os if o.status=='delivered'),'total_customers':sum(v.role=='customer' for v in users),'online_drivers':db.scalar(select(func.count(Driver.id)).where(Driver.online.is_(True))),'pending_settlements':sum(s.status=='pending' for s in ss)},'orders':[order_json(o) for o in os],'users':[view_user(db,v) for v in users],'drivers':[driver_json(d) for d in db.scalars(select(Driver))],'config':{k:getattr(c,k) for k in ['max_group_distance_km','dispatch_radius_km','base_delivery_fee','per_km_fee','commission_rate']},'settlements':[settlement_json(s) for s in ss]}
+    applications=list(db.scalars(select(DriverApplication).order_by(DriverApplication.created_at.desc())))
+    shifts=list(db.scalars(select(DriverShift).order_by(DriverShift.starts_at.desc())))
+    return {'stats':{'total_orders':db.scalar(select(func.count(Order.id))),'active_orders':sum(o.status not in DONE for o in os),'revenue':sum(o.total-o.refund_amount for o in os if o.status=='delivered'),'total_customers':sum(v.role=='customer' for v in users),'online_drivers':db.scalar(select(func.count(Driver.id)).where(Driver.online.is_(True))),'pending_settlements':sum(s.status=='pending' for s in ss)},'orders':[order_json(o) for o in os],'users':[view_user(db,v) for v in users],'drivers':[driver_json(d) for d in db.scalars(select(Driver))],'driver_applications':[{'id':a.id,'name':a.name,'email':a.email,'phone':a.phone,'status':a.status,'review_reason':a.review_reason,'created_at':a.created_at.isoformat()} for a in applications],'driver_shifts':[{'id':s.id,'driver_id':s.driver_id,'driver_name':db.get(User,s.driver_id).name,'starts_at':s.starts_at.isoformat(),'ends_at':s.ends_at.isoformat(),'status':s.status,'note':s.note} for s in shifts],'config':{k:getattr(c,k) for k in ['max_group_distance_km','dispatch_radius_km','base_delivery_fee','per_km_fee','commission_rate']},'settlements':[settlement_json(s) for s in ss]}
+
+@router.get('/driver/shifts')
+def driver_shifts(db:Session=Depends(get_db),u:User=Depends(driver_user)):
+    shifts=db.scalars(select(DriverShift).where(DriverShift.driver_id==u.id,DriverShift.status=='scheduled').order_by(DriverShift.starts_at))
+    return {'shifts':[{'id':s.id,'starts_at':s.starts_at.isoformat(),'ends_at':s.ends_at.isoformat(),'status':s.status,'note':s.note} for s in shifts]}
+
+@router.get('/admin/driver-applications')
+def driver_applications(db:Session=Depends(get_db),u:User=Depends(admin)):
+    rows=db.scalars(select(DriverApplication).order_by(DriverApplication.created_at.desc()))
+    return {'applications':[{'id':a.id,'name':a.name,'email':a.email,'phone':a.phone,'status':a.status,'review_reason':a.review_reason,'created_at':a.created_at.isoformat()} for a in rows]}
+
+@router.post('/admin/driver-applications/{application_id}/review')
+def driver_application_review(application_id:str,data:DriverApplicationReview,db:Session=Depends(get_db),u:User=Depends(admin)):
+    application=db.scalar(select(DriverApplication).where(DriverApplication.id==application_id).with_for_update())
+    if not application:fail('Driver application was not found.',404)
+    if application.status!='pending':fail('This driver application has already been reviewed.',409)
+    if data.status=='rejected' and not data.reason.strip():fail('Add a reason when rejecting a driver application.')
+    if data.status=='approved':
+        if db.scalar(select(User).where(User.email==application.email)):fail('This email already belongs to an account.',409)
+        driver=User(name=application.name,email=application.email,phone=application.phone,password_hash=application.password_hash,role='driver',active=True)
+        db.add(driver);db.flush()
+        db.add(Driver(id=driver.id,online=False,available=True,lat=10.7769,lng=106.7009,last_location_at=now()))
+    application.status=data.status
+    application.review_reason=data.reason.strip()
+    application.reviewed_by=u.id
+    application.reviewed_at=now()
+    db.flush()
+    return {'application':{'id':application.id,'status':application.status,'review_reason':application.review_reason}}
+
+def shift_json(shift):
+    return {'id':shift.id,'driver_id':shift.driver_id,'starts_at':shift.starts_at.isoformat(),'ends_at':shift.ends_at.isoformat(),'status':shift.status,'note':shift.note}
+
+@router.post('/admin/driver-shifts',status_code=201)
+def driver_shift_create(data:DriverShiftCreate,db:Session=Depends(get_db),u:User=Depends(admin)):
+    driver=db.scalar(select(Driver).where(Driver.id==data.driver_id).with_for_update())
+    driver_account=db.get(User,data.driver_id)
+    if not driver or not driver_account or not driver_account.active:fail('Choose an active driver account.',404)
+    vietnam=timezone(timedelta(hours=7))
+    starts=data.starts_at.replace(tzinfo=vietnam) if data.starts_at.tzinfo is None else data.starts_at.astimezone(timezone.utc)
+    ends=data.ends_at.replace(tzinfo=vietnam) if data.ends_at.tzinfo is None else data.ends_at.astimezone(timezone.utc)
+    if starts<=now() or ends<=starts:fail('A shift must start in the future and end after it starts.')
+    overlap=db.scalar(select(DriverShift.id).where(DriverShift.driver_id==driver.id,DriverShift.status=='scheduled',DriverShift.starts_at<ends,DriverShift.ends_at>starts))
+    if overlap:fail('This driver already has a scheduled shift during that time.',409)
+    shift=DriverShift(driver_id=driver.id,starts_at=starts,ends_at=ends,note=data.note,created_by=u.id)
+    db.add(shift);db.flush()
+    return {'shift':shift_json(shift)}
+
+@router.post('/admin/driver-shifts/{shift_id}/cancel')
+def driver_shift_cancel(shift_id:str,db:Session=Depends(get_db),u:User=Depends(admin)):
+    shift=db.scalar(select(DriverShift).where(DriverShift.id==shift_id).with_for_update())
+    if not shift:fail('Driver shift was not found.',404)
+    if shift.status!='scheduled':fail('Only scheduled shifts can be cancelled.',409)
+    shift.status='cancelled';db.flush()
+    return {'shift':shift_json(shift)}
 
 @router.patch('/admin/users/{id_}')
 def user_update(id_:str,data:AccountEdit,db:Session=Depends(get_db),u:User=Depends(admin)):

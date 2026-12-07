@@ -12,14 +12,14 @@ The implementation uses Python/FastAPI/HTML/Bootstrap/JavaScript/PostgreSQL. The
 | FR02 | Dish detail: image, description, price and availability | Inspect detail; sold-out items cannot enter cart |
 | FR03 | Size/sugar/ice, multiple priced toppings, notes/defaults | Verify options and surcharge; reject undefined options |
 | FR04 | Persisted customer cart with per-line customization | Add different customizations; reload and inspect |
-| FR05 | One cart grouped by restaurant; parent and separate suborders | Checkout two nearby restaurants; verify two suborders |
+| FR05 / REQ-9 | One cart can hold multiple restaurants; each checkout creates one order for the selected restaurant and leaves other groups in the cart | Add dishes from two restaurants; checkout one; verify one restaurant suborder and remaining items; then checkout the other |
 | FR06 | Server totals, promotions and per-restaurant delivery | Verify items+fees−discount and invalid promo error |
-| FR07 | Delivery details, COD/online, immutable snapshot, idempotency | Repeat submission; verify one order; fail/retry online |
+| FR07 | Delivery details and account address book/profile, COD/online sandbox, immutable snapshot, idempotency | Add/default/delete saved addresses; edit profile; repeat submission; fail/retry online |
 | FR08 | Restaurant menu, acceptance and preparation workspace | Owner accepts/rejects/prepares/marks ready only its portion |
 | FR09 | Nearby available-driver selection/radius and pickup sequencing | Skip unavailable drivers; show pending dispatch without candidates |
-| FR10 | Driver offer detail, acceptance, decline/reassignment and unanswered-offer expiry | Decline/expire then offer to another eligible driver; reject unrelated driver |
+| FR10 | Driver offer detail, acceptance, decline/reassignment and unanswered-offer expiry; driver application review and shift scheduling | Decline/expire then offer to another eligible driver; approve/reject application; reject overlapping shifts |
 | FR11 | Periodic browser GPS with persisted coordinate timestamp | Grant GPS; inspect successive updates during active work |
-| FR12 | Customer timeline/map polling and stale-position feedback | Advance states from another session; interrupt GPS and observe staleness |
+| FR12 | Customer timeline/map, role-scoped Server-Sent Events with polling fallback, and stale-position feedback | Advance states from another session; verify live update; interrupt GPS and observe staleness |
 | FR13 | Completion requires every ordered pickup and COD confirmation | Reject early completion; collect all stops and deliver |
 | FR14 | Delivered restaurant/driver reviews, score/duplicate/owner checks | Reject pending/unowned/repeated/invalid-rating review |
 | FR15 | Role-scoped dated revenue reports, history and settlements | Restaurant sees own data; admin sees all; other roles denied/audited |
@@ -31,8 +31,8 @@ Dispatch uses geographic pickup distance, not live road/traffic routing. GPS/map
 | ID | Implementation and verification | Operational qualification |
 | --- | --- | --- |
 | NFR01 | `scripts/load_test.py --demo --users 200 --requests 2000`: signs in as a seeded customer, measures catalog/menu p95≤2s and failures, writes JSON evidence | Use a dedicated customer and representative data on intended hardware; code alone is not performance evidence |
-| NFR02 | Driver location cadence 10s; tracking polls within 20s; persisted timestamps/stale feedback | Stable network and active permissioned browser required; background suspension prevents a hard mobile guarantee |
-| NFR03 | TLS proxy config, production secure-cookie guard, hashed passwords, signed callbacks; no card/CVV fields | Enable HTTPS for public traffic; local HTTP is development; payments are sandbox |
+| NFR02 | Driver location cadence 9s; role-scoped order events over SSE with reconnect and existing polling fallback; persisted timestamps/stale feedback | Stable network and active permissioned browser required; background suspension prevents a hard mobile guarantee |
+| NFR03 | TLS proxy config, production secure-cookie guard, hashed passwords, signed callbacks; no card/CVV fields | Enable HTTPS for public traffic; local HTTP is development; online checkout remains sandbox until a live provider/bank transfer flow is configured |
 | NFR04 | Session/role/ownership checks and forbidden-access audit logs | Retain logs; verify customer/driver report/admin/settlement requests return 403 |
 | NFR05 | UUIDs, unique emails, restaurant dish codes, order/trip codes, callback references | Preserve PostgreSQL constraints across migrations |
 | NFR06 | Server revalidation and recalculation, transactional idempotent checkout, callback replay protection | Exercise stale cart, duplicate requests, payment failure and partial rejection |
@@ -53,7 +53,7 @@ Dispatch uses geographic pickup distance, not live road/traffic routing. GPS/map
 | QĐ6 / QD6 | Single invoice, restaurant allocations, per-restaurant fees, promos, online transaction and COD allocations | Parent reconciles to suborders; rejection credits exact portion/COD |
 | QĐ7 / QD7 | Sunday23:59 Vietnam reconciliation; restaurant less commission; driver fees−COD; signed values and pending/paid; unique sources | Rerun without duplication; verify online/COD amounts and payment marking |
 
-Numeric distance/fee/commission/promotion values are configurable implementation choices because the report gives no constants. One multi-stop trip can serve the active portions; every suborder remains linked to its restaurant/pickup. Money and selected options become immutable order snapshots.
+Numeric distance/fee/commission/promotion values are configurable implementation choices because the report gives no constants. REQ-9 is interpreted as one restaurant per checkout, not one restaurant per basket. Each order has a single restaurant suborder; subsequent checkouts create separate orders from the remaining cart groups. Money and selected options become immutable order snapshots.
 
 ## Use cases and alternatives
 
@@ -84,7 +84,7 @@ Customer, restaurant, driver and admin are implemented; accounting is available 
 
 Use separate browser profiles and a dedicated test database. Never reset a live database for demonstration.
 
-1. Discover/filter and customize dishes from two nearby restaurants. Edit quantities/options/notes; inspect delivery allocations.
+1. Discover/filter and customize dishes from two restaurants. Edit quantities/options/notes; check out one restaurant group and verify the other remains in the basket, then place its separate order.
 2. Try stale prices, sold-out items, restaurant pause, far-apart restaurants, bad coordinates and promotions; verify actionable rejection without duplicate/charged orders.
 3. Checkout COD and online; repeat idempotency key; simulate success/failure/retry/replayed callback. Verify invoice and allocations.
 4. Accept one portion and reject another; verify its exact refund/COD credit. Attempt cross-owner changes and forbidden reports/admin access; inspect audit logs.

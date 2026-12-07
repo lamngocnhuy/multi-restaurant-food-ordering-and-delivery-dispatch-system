@@ -18,7 +18,7 @@ def test_simultaneous_checkout_creates_one_invoice_and_one_payment(application):
         dish=db.scalar(select(MenuItem).where(MenuItem.available.is_(True)))
         db.add(CartItem(user_id=u.id,menu_item_id=dish.id,quantity=2,options={},note='Concurrent checkout'))
         db.commit()
-    data=Checkout(address='19 Nguyen Hue, Ho Chi Minh City',lat=10.7769,lng=106.7009,phone='0901234567',payment_method='online',idempotency_key=key)
+    data=Checkout(restaurant_id=dish.restaurant_id,address='19 Nguyen Hue, Ho Chi Minh City',lat=10.7769,lng=106.7009,phone='0901234567',payment_method='online',idempotency_key=key)
     def submit(_):
         with SessionLocal() as db:
             user=db.get(User,customer_id)
